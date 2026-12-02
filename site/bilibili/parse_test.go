@@ -63,6 +63,35 @@ func TestParseInputB23Short(t *testing.T) {
 	}
 }
 
+func TestDynamicPathPattern(t *testing.T) {
+	// t.bilibili.com 动态短链：路径必须整段是数字才进 web-dynamic 解析。
+	match := func(path string) bool {
+		return reDynamicPath.MatchString(path)
+	}
+	if !match("/1276791191865655317") {
+		t.Error("纯数字动态路径应匹配")
+	}
+	if !match("/1276791191865655317/") {
+		t.Error("尾斜杠动态路径应匹配")
+	}
+	if match("/blackboard/activity") {
+		t.Error("活动页路径不应匹配")
+	}
+	if match("/123abc") {
+		t.Error("混合路径不应匹配")
+	}
+	if match("/") {
+		t.Error("根路径不应匹配")
+	}
+}
+
+func TestAdapterMatchDynamicHost(t *testing.T) {
+	a := NewAdapter()
+	if !a.Match("https://t.bilibili.com/1276791191865655317") {
+		t.Error("t.bilibili.com 动态链接应被 B 站适配器认领")
+	}
+}
+
 func TestRenderPathSingleAndMulti(t *testing.T) {
 	c.Defaults()
 	c.SubpathTemplate = "{owner_uname}/{title}"

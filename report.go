@@ -18,13 +18,16 @@ const reportVersion = "1"
 
 // TargetReport 是单个下载目标的结果。
 type TargetReport struct {
-	MediaID string        `json:"media_id,omitempty"`
-	BV      string        `json:"bv,omitempty"`
-	Page    int           `json:"page,omitempty"`
-	Title   string        `json:"title,omitempty"`
-	State   string        `json:"state"` // succeeded / failed
-	Outputs []site.Output `json:"outputs,omitempty"`
-	Error   string        `json:"error,omitempty"`
+	MediaID  string        `json:"media_id,omitempty"`
+	BV       string        `json:"bv,omitempty"`
+	Page     int           `json:"page,omitempty"`
+	Title    string        `json:"title,omitempty"`
+	Site     string        `json:"site,omitempty"`
+	Author   string        `json:"author,omitempty"`
+	AuthorID string        `json:"author_id,omitempty"`
+	State    string        `json:"state"` // succeeded / failed
+	Outputs  []site.Output `json:"outputs,omitempty"`
+	Error    string        `json:"error,omitempty"`
 }
 
 // Report 是 --result-json 写出的完整结果。

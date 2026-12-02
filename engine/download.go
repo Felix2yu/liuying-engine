@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,7 +34,12 @@ func (e *Engine) Download(ctx context.Context, req Request, sink EventSink) (*Re
 		return nil, err
 	}
 
-	result := &Result{MediaID: media[0].ID}
+	result := &Result{
+		MediaID:  media[0].ID,
+		Site:     media[0].Site,
+		Author:   media[0].Author.Name,
+		AuthorID: media[0].Author.ID,
+	}
 	var failures []string
 	total := 0
 
@@ -252,15 +259,36 @@ func pickStream(set *site.StreamSet, sel site.Selection) (site.Stream, error) {
 	return site.Stream{}, NewError(CodeNotFound, StageSelect, "没有可用码流")
 }
 
-// outPath 渲染产物路径：默认 {author}/{title}，多条目追加序号避免互相覆盖。
+// DefaultTemplate 是通用站点的默认产物模板。
+// 第一段是站点标识，客户端据此把「平台」和「作者」分开；
+// 作者名缺失时该段会被跳过，不会再把站点名冒充成用户名。
+const DefaultTemplate = "{site}/{owner_uname}/{title}"
+
+var templatePlaceholder = regexp.MustCompile(`\{([a-zA-Z_]+)\}`)
+
+// renderTemplate 渲染产物相对路径。空占位符产生的空路径段会被丢弃。
+func renderTemplate(tmpl string, fields map[string]string) []string {
+	rendered := templatePlaceholder.ReplaceAllStringFunc(tmpl, func(m string) string {
+		key := strings.Trim(m, "{}")
+		if val, ok := fields[key]; ok {
+			return sanitize(val)
+		}
+		return ""
+	})
+	var clean []string
+	for _, p := range strings.Split(rendered, "/") {
+		if p = sanitize(p); p != "" {
+			clean = append(clean, p)
+		}
+	}
+	return clean
+}
+
+// outPath 渲染产物路径：默认 {site}/{owner_uname}/{title}，多条目追加序号避免互相覆盖。
 func (e *Engine) outPath(m *site.Media, part site.Part, req Request, stream site.Stream) string {
 	ext := stream.Container
 	if ext == "" {
 		ext = "mp4"
-	}
-	author := sanitize(m.Author.Name)
-	if author == "" {
-		author = sanitize(m.Site)
 	}
 	title := sanitize(m.Title)
 	if title == "" {
@@ -274,7 +302,50 @@ func (e *Engine) outPath(m *site.Media, part site.Part, req Request, stream site
 			base = fmt.Sprintf("%s - %02d - %s", title, part.Index, t)
 		}
 	}
-	return filepath.Join(req.OutputDir, author, base+"."+ext)
+
+	tmpl := strings.TrimSpace(req.Template)
+	// 客户端显式传了模板就原样渲染（用户可自己定义用户/站点/标题的布局）；
+	// 只有完全没传模板时才用引擎默认的 {site}/{owner_uname}/{title}。
+	// 不再把旧客户端的 {owner_uname}/{title} 当"旧模板"强行补站点段——
+	// 否则非 B 站站点会多出一个站点名目录，库按路径首段当 UP 主时会把用户名挡住。
+	if tmpl == "" {
+		tmpl = DefaultTemplate
+	}
+	fields := map[string]string{
+		"site":        m.Site,
+		"site_name":   siteDisplayName(m.Site),
+		"owner_uname": m.Author.Name,
+		"owner_id":    m.Author.ID,
+		"title":       base,
+		"part":        part.Title,
+		"page":        strconv.Itoa(part.Index),
+		"page02":      fmt.Sprintf("%02d", part.Index),
+		"media_id":    m.ID,
+		"kind":        stream.Kind,
+		"ext":         ext,
+	}
+	clean := renderTemplate(tmpl, fields)
+	if len(clean) == 0 {
+		clean = []string{sanitize(base)}
+	}
+	return filepath.Join(req.OutputDir, filepath.Join(clean...)+"."+ext)
+}
+
+// siteDisplayName 是模板 {site_name} 使用的中文站点名。路径默认仍用英文标识，
+// 避免不同系统的文件名编码差异；需要中文目录时用户可自行改模板。
+func siteDisplayName(site string) string {
+	switch site {
+	case "bilibili":
+		return "哔哩哔哩"
+	case "x":
+		return "X"
+	case "xiaohongshu":
+		return "小红书"
+	case "douyin":
+		return "抖音"
+	default:
+		return site
+	}
 }
 
 var illegal = strings.NewReplacer(

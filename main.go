@@ -267,10 +267,13 @@ func downloadAll(targets []api.Video, outcomes *outcomeCollector) {
 			}
 
 			report := TargetReport{
-				MediaID: v.BV,
-				BV:      v.BV,
-				Page:    v.ActivePage,
-				Title:   v.Title,
+				MediaID:  v.BV,
+				BV:       v.BV,
+				Page:     v.ActivePage,
+				Title:    v.Title,
+				Site:     "bilibili",
+				Author:   v.Owner,
+				AuthorID: fmt.Sprintf("%d", v.OwnerM),
 			}
 
 			stream, err := api.GetStream(v)

@@ -23,7 +23,11 @@ type Output = site.Output
 type Result struct {
 	// MediaID 是站点内稳定 ID；多条目时为第一条。
 	MediaID string `json:"media_id,omitempty"`
-	State   State  `json:"state"`
+	// Site / Author / AuthorID 是解析出来的站点与作者，供上层入库与视频库分组。
+	Site     string `json:"site,omitempty"`
+	Author   string `json:"author,omitempty"`
+	AuthorID string `json:"author_id,omitempty"`
+	State    State  `json:"state"`
 	// Outputs 按落盘顺序排列。
 	Outputs []Output `json:"outputs,omitempty"`
 	// Warnings 是「不影响成功判定」的告警，如弹幕下载失败。

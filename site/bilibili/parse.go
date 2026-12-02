@@ -1,14 +1,17 @@
 package bilibili
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	urlpkg "net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 var (
@@ -16,6 +19,8 @@ var (
 	reAV  = regexp.MustCompile(`(?i)\bav(\d{1,15})\b`)
 	reURL = regexp.MustCompile(`https?://[^\s，。、）】"'<>]+`)
 	reP   = regexp.MustCompile(`(?i)(?:\?|&)p=(\d{1,3})(?:&|$)`)
+	// t.bilibili.com/<纯数字> 是动态短链；路径必须整段是数字，活动页等其它路径不匹配。
+	reDynamicPath = regexp.MustCompile(`^/(\d{5,})/?$`)
 )
 
 // b23 短链跳转用的客户端：不复用主 client（主 client 会跟随重定向，这里只需要最终 URL）。
@@ -23,8 +28,8 @@ var shortClient = &http.Client{
 	CheckRedirect: func(req *http.Request, via []*http.Request) error { return nil },
 }
 
-// ParseInput 把用户输入（BV 号 / 完整 URL / b23.tv 短链 / av 号 / 分享口令）解析成
-// BV 号与起始分 P 页码。不合法的短链会跟随一次 302 后再解析。
+// ParseInput 把用户输入（BV 号 / 完整 URL / b23.tv 短链 / t.bilibili.com 动态 / av 号 / 分享口令）
+// 解析成 BV 号与起始分 P 页码。短链跟随一次 302；动态走 web-dynamic API（WBI 签名）。
 //
 // 页码默认 1；`?p=N` 由 URL 显式给出。
 func ParseInput(input string) (bv string, page int, err error) {
@@ -54,6 +59,15 @@ func ParseInput(input string) (bv string, page int, err error) {
 				if p := pageFromURL(fu); p > 0 {
 					page = p
 				}
+			}
+		} else if strings.EqualFold(u.Host, "t.bilibili.com") {
+			// 动态短链无重定向、页面是 SPA，只能调 API 拿投稿 BV。
+			if m := reDynamicPath.FindStringSubmatch(u.Path); len(m) == 2 {
+				bv, err = dynamicToBVID(apiCtx(), m[1])
+				if err != nil {
+					return "", 0, err
+				}
+				return bv, page, nil
 			}
 		}
 	}
@@ -121,6 +135,144 @@ func resolveShortLink(raw string) (string, error) {
 		final = raw
 	}
 	return final, nil
+}
+
+type dynamicDetailResp struct {
+	Code int `json:"code"`
+	Msg  string `json:"message"`
+	Data struct {
+		Item *struct {
+			Modules struct {
+				ModuleDynamic struct {
+					Major struct {
+						Type    string `json:"type"`
+						Archive struct {
+							BVID string `json:"bvid"`
+						} `json:"archive"`
+					} `json:"major"`
+				} `json:"module_dynamic"`
+			} `json:"modules"`
+			Orig *struct {
+				Modules struct {
+					ModuleDynamic struct {
+						Major struct {
+							Archive struct {
+								BVID string `json:"bvid"`
+							} `json:"archive"`
+						} `json:"major"`
+					} `json:"module_dynamic"`
+				} `json:"modules"`
+			} `json:"orig"`
+		} `json:"item"`
+	} `json:"data"`
+}
+
+// dynamicToBVID 把 t.bilibili.com 动态 ID 解析成投稿 BV 号。
+// 动态页是 SPA、无 302，只能走 web-dynamic detail（WBI 签名）。
+// 该接口对无 buvid 的请求回 -352，所以先经 finger/spi 拿指纹 cookie。
+// 非投稿动态（纯文字/图片等）返回明确错误，避免静默丢链接。
+func dynamicToBVID(ctx context.Context, id string) (string, error) {
+	if err := ensureBuvid(ctx); err != nil {
+		// 指纹失败不直接放弃：有些网络路径不带 buvid 也能过，交给下一步判定。
+		log.Printf("获取 buvid 失败，继续请求动态详情: %v", err)
+	}
+	raw := "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail?id=" + urlpkg.QueryEscape(id)
+	signed, err := sign(raw)
+	if err != nil {
+		return "", fmt.Errorf("动态签名失败: %w", err)
+	}
+	req, err := newAPIRequest(ctx, signed)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Referer", "https://www.bilibili.com/")
+	req.Header.Set("Origin", "https://www.bilibili.com")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if buvid := cachedBuvid3(); buvid != "" {
+		req.AddCookie(&http.Cookie{Name: "buvid3", Value: buvid})
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("请求动态详情失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	var parsed dynamicDetailResp
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("动态详情不是合法 JSON: %w", err)
+	}
+	if parsed.Code != 0 {
+		return "", fmt.Errorf("动态详情接口错误 code=%d msg=%s", parsed.Code, parsed.Msg)
+	}
+	item := parsed.Data.Item
+	if item == nil {
+		return "", fmt.Errorf("动态 %s 不存在或无内容", id)
+	}
+	if bv := item.Modules.ModuleDynamic.Major.Archive.BVID; bv != "" {
+		return bv, nil
+	}
+	// 转发动态：视频在 orig 里。
+	if item.Orig != nil {
+		if bv := item.Orig.Modules.ModuleDynamic.Major.Archive.BVID; bv != "" {
+			return bv, nil
+		}
+	}
+	return "", fmt.Errorf("动态 %s 不含投稿视频", id)
+}
+
+// buvid 缓存：同一进程内 spi 只打一次。
+var (
+	buvidMu sync.Mutex
+	buvid3  string
+)
+
+func cachedBuvid3() string {
+	buvidMu.Lock()
+	defer buvidMu.Unlock()
+	return buvid3
+}
+
+// ensureBuvid 调 finger/spi 拿 b_3/b_4（在响应体里，不是 Set-Cookie）并缓存。
+func ensureBuvid(ctx context.Context) error {
+	buvidMu.Lock()
+	if buvid3 != "" {
+		buvidMu.Unlock()
+		return nil
+	}
+	buvidMu.Unlock()
+
+	req, err := newAPIRequest(ctx, "https://api.bilibili.com/x/frontend/finger/spi")
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	var spi struct {
+		Data struct {
+			B3 string `json:"b_3"`
+			B4 string `json:"b_4"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &spi); err != nil {
+		return err
+	}
+	if spi.Data.B3 == "" {
+		return fmt.Errorf("finger/spi 未返回 buvid")
+	}
+	buvidMu.Lock()
+	buvid3 = spi.Data.B3
+	buvidMu.Unlock()
+	return nil
 }
 
 type avViewResp struct {

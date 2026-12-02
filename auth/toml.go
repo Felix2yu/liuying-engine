@@ -88,10 +88,19 @@ func (s FileStore) Get(_ context.Context, siteName, profile string) (*Profile, e
 	sort.Strings(keys)
 	for _, k := range keys {
 		name := k
-		if mapped, ok := canon[strings.ToLower(k)]; ok {
+		if len(canon) > 0 {
+			// 同一个 profile 可以同时保存多个站点的凭据。按站点映射表过滤，
+			// 避免把 SESSDATA / auth_token / web_session 等跨站 cookie 发给别的站点。
+			mapped, ok := canon[strings.ToLower(k)]
+			if !ok {
+				continue
+			}
 			name = mapped
 		}
 		p.Cookies = append(p.Cookies, site.Cookie{Name: name, Value: values[k]})
+	}
+	if len(p.Cookies) == 0 {
+		return nil, nil
 	}
 	return p, nil
 }

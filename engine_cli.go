@@ -74,6 +74,9 @@ func runEngine(ctx context.Context, urls []string) (int, bool) {
 		if res != nil {
 			report.MediaID = res.MediaID
 			report.BV = res.MediaID
+			report.Site = res.Site
+			report.Author = res.Author
+			report.AuthorID = res.AuthorID
 			report.Outputs = res.Outputs
 			report.State = string(res.State)
 			if res.State != engine.StateSucceeded {
