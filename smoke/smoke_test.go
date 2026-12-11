@@ -41,6 +41,41 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+// skipIfEnvironmentBlocked 在「不是站点改版」的失败上跳过。
+//
+// 出口 IP 被风控、地区限制（例如 GitHub 托管的 runner 在海外）、网络不可达、
+// 需要登录态——这些都无法用来判断适配器的解析结构是否失效，记为跳过才不会
+// 把每日探针变成噪声。真正的结构变化仍会以 upstream_changed 失败。
+func skipIfEnvironmentBlocked(t *testing.T, err error) {
+	t.Helper()
+	reason := ""
+	if se, ok := site.AsResolveError(err); ok {
+		switch se.Code {
+		case site.ErrNetwork:
+			reason = "网络不可达"
+		case site.ErrRateLimited:
+			reason = "被风控/限流"
+		case site.ErrGeoBlocked:
+			reason = "地区限制"
+		case site.ErrAuthRequired, site.ErrAuthExpired:
+			reason = "需要登录态"
+		}
+	}
+	switch engine.CodeOf(err) {
+	case engine.CodeNetwork:
+		reason = "网络不可达"
+	case engine.CodeRateLimited:
+		reason = "被风控/限流"
+	case engine.CodeGeoBlocked:
+		reason = "地区限制"
+	case engine.CodeAuthRequired, engine.CodeAuthExpired:
+		reason = "需要登录态"
+	}
+	if reason != "" {
+		t.Skipf("%s，无法据此判断站点改版：%v", reason, err)
+	}
+}
+
 func TestMain(m *testing.M) {
 	// 让遗留的 bilibili 路径拿到一份确定的默认配置。
 	c.Parse(nil)
@@ -59,6 +94,10 @@ func TestBilibiliResolveAndStream(t *testing.T) {
 	}
 	video, err := api.VideoFromBV(bv)
 	if err != nil {
+		skipIfEnvironmentBlocked(t, err)
+		if e, ok := site.AsResolveError(err); ok && e.Code == site.ErrNotFound {
+			t.Skipf("样本视频已不可用，换一个 SMOKE_BILIBILI_URL：%v", err)
+		}
 		t.Fatalf("取视频详情失败（view 接口或 WBI 可能已变）: %v", err)
 	}
 	if video.Title == "" {
@@ -129,11 +168,8 @@ func TestXiaohongshuResolveAndStream(t *testing.T) {
 	eng := engine.New(engine.Options{}).Register(xiaohongshu.NewAdapter())
 	media, err := eng.Resolve(ctx, raw, site.ResolveOptions{})
 	if err != nil {
+		skipIfEnvironmentBlocked(t, err)
 		switch engine.CodeOf(err) {
-		case engine.CodeNetwork:
-			t.Skipf("网络不可达：%v", err)
-		case engine.CodeAuthRequired:
-			t.Skipf("样本 token 过期或被风控要求登录，换一个 SMOKE_XHS_URL：%v", err)
 		case engine.CodeUpstreamChanged:
 			t.Fatalf("小红书首屏结构或短链已变：%v", err)
 		default:
@@ -169,12 +205,8 @@ func TestDouyinResolveAndStream(t *testing.T) {
 			break
 		}
 		if attempt == 2 {
-			switch engine.CodeOf(err) {
-			case engine.CodeNetwork, engine.CodeAuthRequired:
-				t.Skipf("网络或登录态受限，无法据此判断结构：%v", err)
-			default:
-				t.Fatalf("解析失败（%s）：%v", engine.CodeOf(err), err)
-			}
+			skipIfEnvironmentBlocked(t, err)
+			t.Fatalf("解析失败（%s）：%v", engine.CodeOf(err), err)
 		}
 	}
 	if len(media) == 0 || media[0].ID == "" {

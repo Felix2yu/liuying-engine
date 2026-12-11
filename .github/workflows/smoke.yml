@@ -5,6 +5,11 @@ name: Smoke
 # 与 CI 的分工：CI 必须离线可重复（改代码有没有破坏逻辑），
 # 这里要的恰恰相反 —— 站点改版时 CI 不会红，只有真实请求才知道。
 # 失败即开 issue，标题带站点名，便于一眼看出是哪一家挂了。
+#
+# 注意出口 IP：GitHub 托管的 runner 在海外。B 站会返回 412 风控页、小红书会把
+# 请求重定向到国际版 rednote.com，这两种情况探针会记为 skip（分类分别是
+# rate_limited / geo_blocked），不算失败；要拿到这两家的真实覆盖，请用自托管
+# runner 或在国内网络执行：go test -tags=integration ./smoke/ -v
 
 on:
   schedule:
@@ -55,27 +60,46 @@ jobs:
               '定位后请更新 `smoke/smoke_test.go` 的样本或对应适配器。'
             ].join('\n')
 
-            // 已有同类未关闭 issue 时只追加评论，避免每日刷屏。
-            const existing = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              labels: 'smoke',
-              per_page: 1,
-            })
-            if (existing.data.length > 0) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: existing.data[0].number,
-                body,
-              })
+            const { owner, repo } = context.repo
+            // 仓库关掉 Issues 时开 issue 会 410，整条工作流再多一次无意义的报错，
+            // 这里先探测开关，关了就只写 job summary。
+            const repository = await github.rest.repos.get({ owner, repo })
+            if (!repository.data.has_issues) {
+              core.warning('仓库未启用 Issues，跳过开 issue；失败详情见本次运行日志。')
+              await core.summary
+                .addHeading('站点探针失败')
+                .addRaw(body + '\n\n（仓库未启用 Issues，未创建 issue）')
+                .write()
               return
             }
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title,
-              body,
-              labels: ['smoke'],
-            })
+
+            try {
+              // 已有同类未关闭 issue 时只追加评论，避免每日刷屏。
+              const existing = await github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: 'open',
+                labels: 'smoke',
+                per_page: 1,
+              })
+              if (existing.data.length > 0) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: existing.data[0].number,
+                  body,
+                })
+                return
+              }
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                body,
+                labels: ['smoke'],
+              })
+            } catch (e) {
+              // 权限或 API 变更时不要让「开 issue」本身掩盖真正的探针失败。
+              core.warning(`创建 issue 失败：${e.message}`)
+              await core.summary.addHeading('站点探针失败').addRaw(body).write()
+            }

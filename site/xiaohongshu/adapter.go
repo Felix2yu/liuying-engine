@@ -45,6 +45,13 @@ var (
 
 var hosts = []string{"xiaohongshu.com", "xhslink.cn", "xhslink.com", "xhslink.me"}
 
+// isInternationalHost 判断主机是否属于国际版 rednote.com。
+// 小红书会把海外出口 IP 重定向到这里，属于地区限制，不是首屏结构改版。
+func isInternationalHost(host string) bool {
+	h := strings.ToLower(host)
+	return h == "rednote.com" || strings.HasSuffix(h, ".rednote.com")
+}
+
 // Adapter 实现 site.Adapter 与 site.StreamProvider。
 type Adapter struct {
 	// ShortHosts 允许测试把本地服务当作短链域名；生产留空即使用 xhslink.*。
@@ -322,6 +329,13 @@ func fetchState(ctx context.Context, client *http.Client, target string, auth *s
 		return nil, site.WrapError(site.ErrNetwork, err, "请求笔记页失败")
 	}
 	defer resp.Body.Close()
+	// 海外出口 IP 会被重定向到国际版 rednote.com：页面里没有 noteDetailMap，
+	// 继续往下只会报「首屏结构已变」，把排查方向带偏，这里先归类为地区限制。
+	if resp.Request != nil && resp.Request.URL != nil && isInternationalHost(resp.Request.URL.Hostname()) {
+		return nil, site.NewError(site.ErrGeoBlocked,
+			"请求被重定向到国际版 %s（当前出口 IP 不在中国大陆），取不到笔记首屏",
+			resp.Request.URL.Hostname())
+	}
 	if resp.Request != nil && resp.Request.URL != nil &&
 		strings.Contains(strings.ToLower(resp.Request.URL.Path), "login") {
 		return nil, site.NewError(site.ErrAuthRequired, "笔记页要求登录（xsec_token 可能已过期）")

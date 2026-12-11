@@ -168,7 +168,36 @@ func videoInfoCtx(ctx context.Context, bv string) ([]byte, error) {
 		log.Println(err)
 		return nil, err
 	}
+	if err := apiBodyError(res.StatusCode, body); err != nil {
+		return nil, err
+	}
 	return body, nil
+}
+
+// apiBodyError 把 view 接口的异常响应归类，返回 nil 表示响应可以交给 JSON 解析。
+//
+// HTTP 412 与「200 + HTML」是 B 站对海外/数据中心 IP 的典型风控表现
+// （见 api_test.go 里 requireIntegration 的注释），不是站点改版；
+// 单独报 rate_limited，调用方才不会把它当成结构变化去改解析逻辑。
+func apiBodyError(status int, body []byte) error {
+	head := strings.TrimSpace(string(body))
+	if len(head) > 80 {
+		head = head[:80] + "…"
+	}
+	switch {
+	case status == http.StatusPreconditionFailed || status == http.StatusForbidden ||
+		status == http.StatusTooManyRequests:
+		return site.NewError(site.ErrRateLimited,
+			"view 接口返回 HTTP %d（被风控拦截，常见于海外或数据中心出口 IP）", status)
+	case status >= 500:
+		return site.NewError(site.ErrNetwork, "view 接口返回 HTTP %d", status)
+	case status != http.StatusOK:
+		return site.NewError(site.ErrUpstreamChanged, "view 接口返回 HTTP %d：%s", status, head)
+	case !strings.HasPrefix(head, "{"):
+		return site.NewError(site.ErrRateLimited,
+			"view 接口返回的不是 JSON（疑似风控拦截页）：%s", head)
+	}
+	return nil
 }
 
 func ResolveVideo(v *Video) (*Video, error) {
@@ -186,7 +215,15 @@ func ResolveVideo(v *Video) (*Video, error) {
 // applyVideoInfo 把投稿信息填入 Video：owner、封面、全部分 P。
 // 单 P 时 Pages 也有一条记录，供调用方统一处理；ActivePage 保持调用方传入值。
 func applyVideoInfo(v *Video, resp *biliVideoInfoResp) (*Video, error) {
-	if resp.Code != 0 {
+	switch resp.Code {
+	case 0:
+	case -404:
+		return nil, site.NewError(site.ErrNotFound, "B站返回 code=-404（稿件不存在或已删除）")
+	case -403:
+		return nil, site.NewError(site.ErrGeoBlocked, "B站返回 code=-403（地区或权限限制）")
+	case -412, -352, -799:
+		return nil, site.NewError(site.ErrRateLimited, "B站返回 code=%d（请求被风控拦截）", resp.Code)
+	default:
 		return nil, fmt.Errorf("B站返回错误 code=%d", resp.Code)
 	}
 	v.Cid = resp.Data.Cid.String()
