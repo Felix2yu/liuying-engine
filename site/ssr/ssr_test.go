@@ -115,6 +115,53 @@ func TestSanitizeUndefinedKeepsStringContent(t *testing.T) {
 	}
 }
 
+func TestSanitizeJSLiterals(t *testing.T) {
+	// 小红书首屏会直接序列化 JS 对象：new Set([])、new Map(...) 等不是合法 JSON。
+	raw := []byte(`{"pending":new Set([]),"tags":new Set(["a","b"]),"nested":new Set([1,undefined]),` +
+		`"meta":new Map([["k",1]]),"at":new Date("2026-12-15"),"n":NaN,"inf":Infinity,"neg":-Infinity,` +
+		`"str":"new Set([]) undefined","other":new Error("x")}`)
+	got := SanitizeJS(raw)
+	var v map[string]any
+	if err := json.Unmarshal(got, &v); err != nil {
+		t.Fatalf("清理结果不可解析: %v\n%s", err, got)
+	}
+	if arr, ok := v["pending"].([]any); !ok || len(arr) != 0 {
+		t.Errorf("pending 应为空数组，实际 %#v", v["pending"])
+	}
+	if arr, ok := v["tags"].([]any); !ok || len(arr) != 2 || arr[0] != "a" || arr[1] != "b" {
+		t.Errorf("tags 应保留为数组，实际 %#v", v["tags"])
+	}
+	if arr, ok := v["nested"].([]any); !ok || len(arr) != 2 || arr[1] != nil {
+		t.Errorf("嵌套 undefined 应替换为 null，实际 %#v", v["nested"])
+	}
+	if _, ok := v["meta"].(map[string]any); !ok {
+		t.Errorf("Map 应替换为空对象，实际 %#v", v["meta"])
+	}
+	for _, k := range []string{"at", "n", "inf", "neg", "other"} {
+		if v[k] != nil {
+			t.Errorf("%s 应为 null，实际 %#v", k, v[k])
+		}
+	}
+	if v["str"] != "new Set([]) undefined" {
+		t.Errorf("字符串内容被误改: %#v", v["str"])
+	}
+}
+
+func TestSanitizeConstructorWithNestedParensAndQuotes(t *testing.T) {
+	raw := []byte(`{"a":new Set([["("], ")"]),"b":new Set(notAnArray)}`)
+	got := SanitizeJS(raw)
+	var v map[string]any
+	if err := json.Unmarshal(got, &v); err != nil {
+		t.Fatalf("清理结果不可解析: %v\n%s", err, got)
+	}
+	if arr, ok := v["a"].([]any); !ok || len(arr) != 2 {
+		t.Errorf("a 应为数组，实际 %#v", v["a"])
+	}
+	if arr, ok := v["b"].([]any); !ok || len(arr) != 0 {
+		t.Errorf("非数组参数的 Set 应替换为 []，实际 %#v", v["b"])
+	}
+}
+
 func TestRealWorldInitialState(t *testing.T) {
 	// 小红书式样本：undefined 存在、字符串里带花括号、数值为浮点。
 	html := []byte(`<!doctype html><html><body><script>window.__INITIAL_STATE__={"noteDetailMap":{"abc":{"note":{"noteId":"abc","desc":"标题}{","video":undefined,"imageList":[{"url":"http://x/1.jpg"}]}}}};(function(){})()</script></body></html>`)

@@ -329,7 +329,7 @@ func fetchState(ctx context.Context, client *http.Client, target string, auth *s
 		return nil, site.WrapError(site.ErrUpstreamChanged, err, "首屏数据提取失败")
 	}
 	var state any
-	if err := json.Unmarshal(ssr.SanitizeUndefined(raw), &state); err != nil {
+	if err := json.Unmarshal(ssr.SanitizeJS(raw), &state); err != nil {
 		return nil, site.WrapError(site.ErrUpstreamChanged, err, "首屏数据不是合法 JSON")
 	}
 	return state, nil

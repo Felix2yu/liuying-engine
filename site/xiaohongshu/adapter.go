@@ -356,9 +356,9 @@ func fetchState(ctx context.Context, client *http.Client, target string, auth *s
 	if err != nil {
 		return nil, site.WrapError(site.ErrUpstreamChanged, err, "首屏数据提取失败")
 	}
-	// __INITIAL_STATE__ 是 JS 对象字面量，里面可能有裸 undefined。
+	// __INITIAL_STATE__ 是 JS 对象字面量，里面可能有裸 undefined、new Set(...) 等。
 	var state initialState
-	if err := json.Unmarshal(ssr.SanitizeUndefined(raw), &state); err != nil {
+	if err := json.Unmarshal(ssr.SanitizeJS(raw), &state); err != nil {
 		return nil, site.WrapError(site.ErrUpstreamChanged, err, "首屏数据不是合法 JSON")
 	}
 	if len(state.Note.DetailMap) == 0 {
