@@ -66,6 +66,7 @@ func emitProgress(ev ProgressEvent) {
 type progressWriter struct {
 	w        io.Writer
 	ev       ProgressEvent
+	base     int64 // 本次写入前的已完成字节数（分块续传时非 0）
 	total    int64
 	written  int64
 	start    time.Time
@@ -74,24 +75,31 @@ type progressWriter struct {
 }
 
 func newProgressWriter(w io.Writer, ev ProgressEvent, total int64) *progressWriter {
+	return newProgressWriterAt(w, ev, 0, total)
+}
+
+// newProgressWriterAt 构造从 base 字节处继续写入的进度 writer，
+// 使分块下载时的 Current / Percent 反映整个文件的进度。
+func newProgressWriterAt(w io.Writer, ev ProgressEvent, base, total int64) *progressWriter {
 	now := time.Now()
-	return &progressWriter{w: w, ev: ev, total: total, start: now, lastEmit: now}
+	return &progressWriter{w: w, ev: ev, base: base, total: total, start: now, lastEmit: now}
 }
 
 func (p *progressWriter) Write(b []byte) (int, error) {
 	n, err := p.w.Write(b)
 	p.written += int64(n)
 	now := time.Now()
+	current := p.base + p.written
 	pct := 0
 	if p.total > 0 {
-		pct = int(float64(p.written) / float64(p.total) * 100)
+		pct = int(float64(current) / float64(p.total) * 100)
 	}
 	elapsed := now.Sub(p.lastEmit)
 	shouldEmit := elapsed >= 200*time.Millisecond || pct >= p.lastPct+5
 	if shouldEmit || err != nil {
 		ev := p.ev
 		ev.Event = "progress"
-		ev.Current = p.written
+		ev.Current = current
 		ev.Total = p.total
 		ev.Percent = float64(pct)
 		sec := now.Sub(p.start).Seconds()

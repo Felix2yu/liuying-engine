@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	url2 "net/url"
 	"os"
@@ -866,89 +867,203 @@ func downloadOnce(rawURL string, path string) error {
 	return downloadOnceWith(rawURL, path, downloadMeta{Kind: "video"})
 }
 
+// 单次 Range 请求的目标大小。B 站部分 CDN（如 Akamai）会拒绝超过 60 MiB 的
+// 单块请求，这里沿用 bili-sync / yt-dlp 的保守默认值 32 MiB。
+// 声明为变量便于测试覆盖。
+var downloadChunkSize int64 = 32 << 20
+
+// downloadChunkJitterPercent 让每块在 95%~100% 间随机浮动（yt-dlp 做法），
+// 避免固定分块模式被 CDN 风控识别。
+const downloadChunkJitterPercent = 5
+
+// downloadOnceWith 以带精确上下界的串行分块 Range 请求下载文件，并支持断点续传。
+//
+// B 站 CDN 现在会校验 Range：不带 Range、开放式 Range（bytes=N-）或单块超过
+// 60 MiB 都可能被 403/567 拒绝。因此这里始终发送 bytes=start-end，
+// 每块大小不超过 downloadChunkSize，失败重试时从本地文件已有长度继续。
 func downloadOnceWith(rawURL string, path string, meta downloadMeta) error {
 	if err := ensureDir(path); err != nil {
 		return err
 	}
-	var existing int64
-	if st, err := os.Stat(path); err == nil {
-		existing = st.Size()
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-
 	ctx := c.Ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	var offset int64
+	if st, err := os.Stat(path); err == nil {
+		offset = st.Size()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	// total 是从 Content-Range 得知的文件总大小；0 表示尚未知。
+	var total int64
+	for {
+		chunk := downloadChunkSize - rand.Int64N(downloadChunkSize*downloadChunkJitterPercent/100+1)
+		end := offset + chunk - 1
+		if total > 0 && end >= total {
+			end = total - 1
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Referer", "https://www.bilibili.com")
+		// 媒体流不能做传输压缩，否则 Content-Range 的字节偏移会与解压后的 body 对不上。
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+
+		// 416：本地文件已覆盖完整长度时视为完成；否则删掉残件从头重试。
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			size := contentRangeTotal(resp.Header.Get("Content-Range"))
+			_ = resp.Body.Close()
+			if size > 0 && offset >= size {
+				log.Printf("本地文件已完整（%d bytes），跳过下载：%s", offset, filepath.Base(path))
+				emitProgress(ProgressEvent{
+					Event: "done", MediaID: meta.BV, BV: meta.BV, Page: meta.Page, Kind: meta.Kind,
+					Current: offset, Total: offset, Percent: 100,
+					Outputs: outputOf(path, meta.Kind),
+				})
+				return nil
+			}
+			_ = os.Remove(path)
+			if offset > 0 {
+				// 残件不可用：清空后从头用 Range 再试一次。
+				offset, total = 0, 0
+				continue
+			}
+			// 从头请求 Range 仍被拒，说明服务端不支持 Range：退回普通单连接下载。
+			return downloadSerial(ctx, rawURL, path, meta)
+		}
+
+		// 200：服务端忽略了 Range，只能从头覆盖写整个文件（如不支持分块的图片源）。
+		if resp.StatusCode == http.StatusOK {
+			err := writeWholeResponse(ctx, resp, path, meta)
+			_ = resp.Body.Close()
+			return err
+		}
+
+		if resp.StatusCode != http.StatusPartialContent {
+			_ = resp.Body.Close()
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+
+		start, last, size, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok {
+			_ = resp.Body.Close()
+			return fmt.Errorf("无效的 Content-Range: %q", resp.Header.Get("Content-Range"))
+		}
+		// 本地残件与远端文件对不上（例如签名 URL 换了文件）：删掉残件，交给重试从头下载。
+		if total > 0 && size != total {
+			_ = resp.Body.Close()
+			_ = os.Remove(path)
+			return fmt.Errorf("下载过程中文件大小变化: %d -> %d", total, size)
+		}
+		if start != offset || last > end || last >= size {
+			_ = resp.Body.Close()
+			_ = os.Remove(path)
+			return fmt.Errorf("Content-Range 与请求不符: %q", resp.Header.Get("Content-Range"))
+		}
+		total = size
+
+		written, err := writeRangeChunk(ctx, resp, path, meta, offset, total)
+		_ = resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		if expected := last - start + 1; written != expected {
+			return io.ErrUnexpectedEOF
+		}
+		if last+1 >= size {
+			return nil
+		}
+		offset = last + 1
+	}
+}
+
+// writeRangeChunk 把当前分块写入文件的 offset 处，返回实际写入的字节数。
+func writeRangeChunk(ctx context.Context, resp *http.Response, path string, meta downloadMeta, offset, total int64) (int64, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return 0, err
+	}
+	body := util.NewRateReader(resp.Body, c.RateBytes, ctx)
+	var sink io.Writer = file
+	if progressEnabled() {
+		ev := ProgressEvent{BV: meta.BV, Page: meta.Page, Kind: meta.Kind}
+		sink = newProgressWriterAt(file, ev, offset, total)
+	}
+	return io.Copy(sink, body)
+}
+
+// writeWholeResponse 用响应体覆盖写入整个文件（响应已被解包为 200 完整内容）。
+func writeWholeResponse(ctx context.Context, resp *http.Response, path string, meta downloadMeta) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o666)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	body := util.NewRateReader(resp.Body, c.RateBytes, ctx)
+	var sink io.Writer = file
+	if progressEnabled() {
+		ev := ProgressEvent{BV: meta.BV, Page: meta.Page, Kind: meta.Kind}
+		sink = newProgressWriter(file, ev, resp.ContentLength)
+	}
+	_, err = io.Copy(sink, body)
+	return err
+}
+
+// downloadSerial 是服务端不支持 Range 时的回退：单连接 GET 下载整个文件。
+func downloadSerial(ctx context.Context, rawURL, path string, meta downloadMeta) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Referer", "https://www.bilibili.com")
-	if existing > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-
-	// 本地文件已完整时，CDN 的签名 URL 常对 Range 直接回 416（请求区间超出文件末尾）。
-	// 有 Content-Range 且本地已覆盖完整长度就当作完成；否则删掉残件从头重下。
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && existing > 0 {
-		if total := contentRangeTotal(resp.Header.Get("Content-Range")); total > 0 && existing >= total {
-			log.Printf("本地文件已完整（%d bytes），跳过下载：%s", existing, filepath.Base(path))
-			emitProgress(ProgressEvent{
-				Event: "done", MediaID: meta.BV, BV: meta.BV, Page: meta.Page, Kind: meta.Kind,
-				Current: existing, Total: existing, Percent: 100,
-				Outputs: outputOf(path, meta.Kind),
-			})
-			return nil
-		}
-		_ = resp.Body.Close()
-		_ = os.Remove(path)
-		return downloadOnceWith(rawURL, path, meta)
-	}
-
-	// 206 Partial Content：从断点续写；其它状态一律从头覆盖。
-	appendMode := resp.StatusCode == http.StatusPartialContent && existing > 0
-	if resp.StatusCode != http.StatusOK && !appendMode {
+	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	return writeWholeResponse(ctx, resp, path, meta)
+}
 
-	flags := os.O_CREATE | os.O_RDWR
-	if appendMode {
-		flags |= os.O_APPEND
-	} else {
-		flags |= os.O_TRUNC
+// parseContentRange 解析 Content-Range："bytes START-END/TOTAL"。
+func parseContentRange(header string) (start, end, total int64, ok bool) {
+	const prefix = "bytes "
+	if !strings.HasPrefix(header, prefix) {
+		return 0, 0, 0, false
 	}
-	file, err := os.OpenFile(path, flags, 0o666)
-	if err != nil {
-		return err
+	rangePart, sizePart, found := strings.Cut(strings.TrimSpace(strings.TrimPrefix(header, prefix)), "/")
+	if !found {
+		return 0, 0, 0, false
 	}
-	defer file.Close()
-
-	// 限速 reader + 进度 writer：两者都不改变下载语义，只观测/节流字节流。
-	body := util.NewRateReader(resp.Body, c.RateBytes, ctx)
-	total := resp.ContentLength
-	if appendMode && total > 0 {
-		total += existing
+	startStr, endStr, found := strings.Cut(rangePart, "-")
+	if !found {
+		return 0, 0, 0, false
 	}
-	sink := io.Writer(file)
-	if progressEnabled() {
-		ev := ProgressEvent{BV: meta.BV, Page: meta.Page, Kind: meta.Kind}
-		sink = newProgressWriter(file, ev, total)
+	start, err1 := strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
+	end, err2 := strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
+	total, err3 := strconv.ParseInt(strings.TrimSpace(sizePart), 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
 	}
-	written, err := io.Copy(sink, body)
-	if err != nil {
-		return err
+	if start < 0 || end < start || total <= 0 || end >= total {
+		return 0, 0, 0, false
 	}
-	if appendMode {
-		log.Printf("续传完成：%s (+%d bytes)", filepath.Base(path), written)
-	}
-	return nil
+	return start, end, total, true
 }
 
 // contentRangeTotal 从 Content-Range（"bytes START-END/TOTAL" 或 "bytes */TOTAL"）中取总长度。
