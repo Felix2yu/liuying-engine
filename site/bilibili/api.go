@@ -32,6 +32,15 @@ var client = &http.Client{
 	},
 }
 
+const (
+	// maxAPIResponseBytes 单次 B 站 API 响应读取上限（JSON 类接口）。
+	maxAPIResponseBytes = 16 << 20
+	// maxDanmakuResponseBytes 弹幕 XML（原始/解压后）读取上限。
+	maxDanmakuResponseBytes = 32 << 20
+	// maxSubtitleResponseBytes 字幕 JSON 读取上限。
+	maxSubtitleResponseBytes = 8 << 20
+)
+
 const defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36 Edg/123.0.0.0"
 
 // newAPIRequest 统一构造 B 站 API 请求：带 context、UA、Referer，
@@ -164,7 +173,7 @@ func videoInfoCtx(ctx context.Context, bv string) ([]byte, error) {
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
 		log.Println(err)
 		return nil, err
@@ -287,7 +296,7 @@ func videoFromUP(ctx context.Context, mid string, pn int) (rt []byte, err error)
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +492,7 @@ func fetchDashCtx(ctx context.Context, v Video) (*biliDashResp, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -667,7 +676,7 @@ func PrintDASHInfo(v Video) error {
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
 		return err
 	}
@@ -797,10 +806,12 @@ func downloadFileWith(rawURL string, path string, meta downloadMeta) error {
 			// 指数退避：1s、2s；期间响应取消信号。
 			wait := time.Duration(1<<uint(i-2)) * time.Second
 			if c.Ctx != nil {
+				timer := time.NewTimer(wait)
 				select {
 				case <-c.Ctx.Done():
+					timer.Stop()
 					return c.Ctx.Err()
-				case <-time.After(wait):
+				case <-timer.C:
 				}
 			} else {
 				time.Sleep(wait)

@@ -110,12 +110,8 @@ func downloadSegments(
 		if len(playlist.MapRange) == 2 {
 			start, length = playlist.MapRange[0], playlist.MapRange[1]
 		}
-		data, err := getBytes(ctx, client, playlist.MapURI, opt.Headers, start, length)
-		if err != nil {
+		if err := downloadToFile(ctx, client, playlist.MapURI, opt.Headers, start, length, filepath.Join(dir, "init")); err != nil {
 			return fmt.Errorf("取初始化段失败: %w", err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "init"), data, 0o644); err != nil {
-			return err
 		}
 	}
 
@@ -205,16 +201,22 @@ func fetchSegment(
 	if seg.HasRange {
 		start, length = seg.RangeStart, seg.RangeLen
 	}
-	data, err := getBytes(ctx, client, seg.URI, headers, start, length)
-	if err != nil {
-		return fmt.Errorf("分片 %d: %w", idx, err)
-	}
+	dst := filepath.Join(dir, segmentName(idx))
 	if playlist.Key.Method == "AES-128" {
+		data, err := getBytes(ctx, client, seg.URI, headers, start, length)
+		if err != nil {
+			return fmt.Errorf("分片 %d: %w", idx, err)
+		}
 		if data, err = decryptAES128(data, key, playlist.Key.IV, seg.Seq); err != nil {
 			return fmt.Errorf("分片 %d 解密失败: %w", idx, err)
 		}
+		return os.WriteFile(dst, data, 0o644)
 	}
-	return os.WriteFile(filepath.Join(dir, segmentName(idx)), data, 0o644)
+	// 未加密的分片边下边写，避免整片驻留内存（并发 worker 数 × 分片大小）。
+	if err := downloadToFile(ctx, client, seg.URI, headers, start, length, dst); err != nil {
+		return fmt.Errorf("分片 %d: %w", idx, err)
+	}
+	return nil
 }
 
 func segmentName(idx int) string { return fmt.Sprintf("seg-%08d", idx) }
@@ -256,14 +258,8 @@ func concat(dir string, playlist *MediaPlaylist, outPath string) error {
 	return os.Rename(tmp, outPath)
 }
 
-// getBytes 取一段字节。length>0 时发 Range 请求。
-func getBytes(
-	ctx context.Context,
-	client *http.Client,
-	rawURL string,
-	headers http.Header,
-	start, length int64,
-) ([]byte, error) {
+// newRangeRequest 构造分片/清单请求；length>0 时附加 Range 头。
+func newRangeRequest(ctx context.Context, rawURL string, headers http.Header, start, length int64) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -276,18 +272,80 @@ func getBytes(
 	if length > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
 	}
+	return req, nil
+}
+
+// checkRangeResponse 校验状态码：带 Range 时接受 206 与 200，否则仅 200。
+func checkRangeResponse(resp *http.Response, length int64) error {
+	if length > 0 {
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// downloadToFile 把一段响应流式写入 dst，失败时清理半成品文件。
+func downloadToFile(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	headers http.Header,
+	start, length int64,
+	dst string,
+) error {
+	req, err := newRangeRequest(ctx, rawURL, headers, start, length)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := checkRangeResponse(resp, length); err != nil {
+		return err
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(dst)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dst)
+		return closeErr
+	}
+	return nil
+}
+
+// getBytes 取一段字节。length>0 时发 Range 请求。
+func getBytes(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	headers http.Header,
+	start, length int64,
+) ([]byte, error) {
+	req, err := newRangeRequest(ctx, rawURL, headers, start, length)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-
-	if length > 0 {
-		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-		}
-	} else if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	if err := checkRangeResponse(resp, length); err != nil {
+		return nil, err
 	}
 	return io.ReadAll(resp.Body)
 }

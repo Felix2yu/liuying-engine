@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Felix2yu/liuying-engine/site"
 	"github.com/Felix2yu/liuying-engine/site/ssr"
@@ -35,8 +36,9 @@ const (
 )
 
 var (
-	reURL     = regexp.MustCompile(`https?://[^\s，。、）】"'<>]+`)
-	reAwemeID = regexp.MustCompile(`(?i)/(?:video|note|slides)/(\d{8,25})`)
+	reURL       = regexp.MustCompile(`https?://[^\s，。、）】"'<>]+`)
+	reAwemeID   = regexp.MustCompile(`(?i)/(?:video|note|slides)/(\d{8,25})`)
+	reNumericID = regexp.MustCompile(`^\d{8,25}$`)
 )
 
 var hosts = []string{"douyin.com", "iesdouyin.com", "douyin.com.cn"}
@@ -181,13 +183,16 @@ func needsCDNRewrite(raw string) bool {
 // directMediaURL 逐跳跟随播放地址的 302，并把被污染/不可达的 jspcdn.cn 域名
 // 换成 Location 里 real_host 指定的真实 CDN。改写路径时要去掉重复的 hostname 前缀。
 // 必须走到最终 2xx 才返回：真实 CDN 偶尔还会再跳一个 jspcdn 边缘域名。
+// directMediaClient 复用同一个 Transport，只关心重定向本身；不再每跳新建 client。
+var directMediaClient = &http.Client{
+	Transport: http.DefaultClient.Transport,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func directMediaURL(ctx context.Context, raw string) string {
-	client := &http.Client{
-		Transport: http.DefaultClient.Transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := directMediaClient
 	current := raw
 	for hop := 0; hop < 5; hop++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
@@ -294,22 +299,31 @@ func (a *Adapter) canonicalURL(ctx context.Context, client *http.Client, raw str
 	return final, nil
 }
 
+// sessionClients 缓存「基础客户端 → 带 CookieJar 的会话客户端」映射，
+// 避免每次解析都新建 jar 与 client。Jar 由 net/http 保证并发安全。
+var sessionClients sync.Map // map[*http.Client]*http.Client
+
 // sessionClient 给调用方注入的客户端套上 CookieJar，复用其 Transport（代理、TLS 配置）。
 // 抖音的 ttwid 必须通过同一会话带回，两个无状态请求只会拿到两次空壳。
 func sessionClient(base *http.Client) *http.Client {
 	if base == nil {
 		base = http.DefaultClient
 	}
+	if cached, ok := sessionClients.Load(base); ok {
+		return cached.(*http.Client)
+	}
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return base
 	}
-	return &http.Client{
+	c := &http.Client{
 		Jar:           jar,
 		Transport:     base.Transport,
 		CheckRedirect: base.CheckRedirect,
 		Timeout:       base.Timeout,
 	}
+	actual, _ := sessionClients.LoadOrStore(base, c)
+	return actual.(*http.Client)
 }
 
 func fetchState(ctx context.Context, client *http.Client, target string, auth *site.Auth) (any, error) {
@@ -452,7 +466,7 @@ func awemeID(raw string) string {
 	}
 	if u, err := url.Parse(raw); err == nil {
 		for _, key := range []string{"modal_id", "item_id", "aweme_id"} {
-			if v := u.Query().Get(key); regexp.MustCompile(`^\d{8,25}$`).MatchString(v) {
+			if v := u.Query().Get(key); reNumericID.MatchString(v) {
 				return v
 			}
 		}

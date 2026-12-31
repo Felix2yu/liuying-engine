@@ -80,7 +80,7 @@ func SeasonVideos(seasonID, epID string) ([]Video, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
 		return nil, err
 	}

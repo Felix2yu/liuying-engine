@@ -138,7 +138,7 @@ func resolveShortLink(raw string) (string, error) {
 }
 
 type dynamicDetailResp struct {
-	Code int `json:"code"`
+	Code int    `json:"code"`
 	Msg  string `json:"message"`
 	Data struct {
 		Item *struct {
@@ -196,7 +196,7 @@ func dynamicToBVID(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("请求动态详情失败: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
 		return "", err
 	}
@@ -253,7 +253,7 @@ func ensureBuvid(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
 		return err
 	}
@@ -294,7 +294,7 @@ func avToBV(aid string) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
 		return "", err
 	}

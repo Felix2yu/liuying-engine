@@ -73,7 +73,7 @@ func downloadDanmaku(stream *Stream) error {
 	if res.StatusCode != 200 {
 		return fmt.Errorf("HTTP %d", res.StatusCode)
 	}
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxDanmakuResponseBytes))
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func downloadDanmaku(stream *Stream) error {
 		if zerr != nil {
 			return fmt.Errorf("弹幕 gzip 解压失败: %w", zerr)
 		}
-		plain, rerr := io.ReadAll(zr)
+		plain, rerr := io.ReadAll(io.LimitReader(zr, maxDanmakuResponseBytes))
 		zr.Close()
 		if rerr != nil {
 			return rerr
@@ -94,7 +94,7 @@ func downloadDanmaku(stream *Stream) error {
 		body = plain
 	case enc == "deflate":
 		fr := flate.NewReader(bytes.NewReader(body))
-		plain, rerr := io.ReadAll(fr)
+		plain, rerr := io.ReadAll(io.LimitReader(fr, maxDanmakuResponseBytes))
 		fr.Close()
 		if rerr != nil {
 			return rerr
@@ -215,7 +215,7 @@ func downloadSubtitles(stream *Stream) error {
 		return err
 	}
 	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxAPIResponseBytes))
 	if err != nil {
 		return err
 	}
@@ -242,7 +242,7 @@ func downloadSubtitles(stream *Stream) error {
 		if err != nil {
 			continue
 		}
-		sbody, err := io.ReadAll(sres.Body)
+		sbody, err := io.ReadAll(io.LimitReader(sres.Body, maxSubtitleResponseBytes))
 		sres.Body.Close()
 		if err != nil {
 			continue

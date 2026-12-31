@@ -145,7 +145,7 @@ func getWbiKeys() (string, string) {
 		return "", ""
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
 	if err != nil {
 		return "", ""
 	}
