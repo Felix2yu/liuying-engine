@@ -283,9 +283,13 @@ func (a *Adapter) fetchTweet(ctx context.Context, client *http.Client, id string
 	case http.StatusOK:
 	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
 		// 受保护账号、敏感内容、已删除都会走到这里；三者无法从状态码区分。
+		// 403 也可能是端点整体拒绝匿名访问，由 smoke 的对照推文探针进一步区分。
 		return nil, &site.ResolveError{
-			Code:    site.ErrAuthRequired,
-			Message: "推文不可见：可能已删除、为受保护账号或含敏感内容（需要登录态 cookie）",
+			Code: site.ErrAuthRequired,
+			Message: fmt.Sprintf(
+				"推文不可见（HTTP %d）：可能已删除、为受保护账号、含敏感内容，或端点已拒绝匿名访问",
+				resp.StatusCode,
+			),
 		}
 	default:
 		return nil, fmt.Errorf("推文详情返回 HTTP %d", resp.StatusCode)

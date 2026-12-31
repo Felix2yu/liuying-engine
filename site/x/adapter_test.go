@@ -161,6 +161,20 @@ func TestResolveProtectedIsAuthRequired(t *testing.T) {
 	}
 }
 
+func TestResolveForbiddenIsAuthRequired(t *testing.T) {
+	srv := newServer(t, http.StatusForbidden, "")
+	a := &Adapter{Endpoint: srv.URL}
+
+	_, err := a.Resolve(context.Background(), "https://x.com/example/status/1234567890123456789", site.ResolveOptions{})
+	re, ok := site.AsResolveError(err)
+	if !ok || re.Code != site.ErrAuthRequired {
+		t.Fatalf("403 应映射为 auth_required（端点拒绝匿名访问），实际 %v", err)
+	}
+	if !strings.Contains(re.Message, "403") {
+		t.Errorf("消息应含 HTTP 状态码 403，实际 %q", re.Message)
+	}
+}
+
 func TestResolveMalformedJSON(t *testing.T) {
 	srv := newServer(t, http.StatusOK, `{"broken":`)
 	a := &Adapter{Endpoint: srv.URL}

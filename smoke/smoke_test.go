@@ -27,6 +27,9 @@ const (
 	defaultBilibili = "https://www.bilibili.com/video/BV1GJ411x7h7"
 	// 用户验证过的视频推文：同时探 syndication 端点与 variants 结构；过期时用 SMOKE_X_URL 覆盖。
 	defaultX = "https://x.com/marypeters7615/status/2125559167767199885?a=_fvNfoTHHiRG6F7BJvo&s=46"
+	// 对照推文：jack 首条永久纯文字推文。端点可达时 Resolve 必返 not_found
+	//（无视频可下），用于区分「仅样本不可见」与「端点整体拒绝匿名取数」。
+	controlX = "https://x.com/jack/status/20"
 	// 用户验证过的正文页直链（短链路径由离线单测覆盖）；token 过期时用 SMOKE_XHS_URL 覆盖。
 	defaultXHS = "https://www.xiaohongshu.com/explore/6b06d8f2000000002b006721" +
 		"?xsec_token=CBt9QfeBEeel3ucFVeAuQAAvyXXhYBdVNOgscQ3BNbreI=&xsec_source=app_share"
@@ -119,8 +122,8 @@ func TestBilibiliResolveAndStream(t *testing.T) {
 
 // TestXEndpointAlive 验证 syndication 端点仍可访问且信封结构未变。
 //
-// 这里**不要求**必须有视频：默认样本是纯文字推文，能取到 id_str/text 就说明
-// 端点与信封可用；如果连这个都挂了，说明 X 改了取数方式（需要改用 GraphQL）。
+// 能解析出码流（或确认内容无视频）即说明端点与信封可用；如果连这个都挂了，
+// 说明 X 改了取数方式（需要改用 GraphQL）。
 func TestXEndpointAlive(t *testing.T) {
 	url := envOr("SMOKE_X_URL", defaultX)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -141,6 +144,27 @@ func TestXEndpointAlive(t *testing.T) {
 			// 网络不可达无法区分「站点改版」与「这台机器到不了 X」，
 			// 直接失败会把每日探针变成噪声；记为跳过并保留日志。
 			t.Skipf("网络不可达，无法据此判断站点改版：%v", err)
+		case engine.CodeAuthRequired, engine.CodeAuthExpired:
+			// auth_required 有两种含义：仅样本不可见（已删/受限），或端点
+			// 整体拒绝匿名取数（取数路径失效）。用对照推文区分——后者正是
+			// 探针要报的真信号，所以这里不能像 skipIfEnvironmentBlocked
+			// 那样一概记为跳过。
+			controlErr := err
+			if url != controlX {
+				// 独立超时：样本请求可能已耗尽共享预算，避免对照误判为网络错误。
+				cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_, controlErr = eng.Resolve(cctx, controlX, site.ResolveOptions{})
+				ccancel()
+			}
+			ccode := engine.CodeOf(controlErr)
+			switch {
+			case controlErr == nil || ccode == engine.CodeNotFound:
+				t.Skipf("样本推文不可见（可能已删/受限），换 SMOKE_X_URL：%v", err)
+			case ccode == engine.CodeAuthRequired || ccode == engine.CodeAuthExpired:
+				t.Fatalf("端点拒绝匿名取数（对照推文也不可见），X 可能已关闭 syndication 公开访问，需要更换取数方式：%v", err)
+			default:
+				t.Fatalf("样本不可见且对照探针异常，无法归因：样本=%v 对照=%v", err, controlErr)
+			}
 		default:
 			t.Fatalf("解析失败（%s）：%v", code, err)
 		}
