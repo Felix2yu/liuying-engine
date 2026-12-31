@@ -147,22 +147,46 @@ func (a *Adapter) Resolve(ctx context.Context, rawURL string, opt site.ResolveOp
 		m.Duration = videoDuration(note)
 		parts = append(parts, site.Part{Index: 1, ID: noteID, Title: m.Title, Duration: m.Duration})
 	} else {
+		// 实况照片拆成两个相邻的 Part：静态图与它的动态视频（kind=live）。
+		// Part.Index 是连续序号，图片编号放 Title 里，后续图片的序号不会被实况视频打乱语义。
+		imgNo := 0
+		seq := 0
 		for _, img := range note.ImageList {
 			u := imageURL(img)
 			if u == "" {
 				continue
 			}
-			idx := len(parts) + 1
-			groups[strconv.Itoa(idx)] = []streamSpec{{
+			imgNo++
+			seq++
+			groups[strconv.Itoa(seq)] = []streamSpec{{
 				Kind:      "image",
 				URL:       u,
 				Container: extensionOf(u),
 			}}
 			parts = append(parts, site.Part{
-				Index: idx,
-				ID:    fmt.Sprintf("%s-%d", noteID, idx),
-				Title: fmt.Sprintf("图片 #%d", idx),
+				Index: seq,
+				ID:    fmt.Sprintf("%s-%d", noteID, imgNo),
+				Title: fmt.Sprintf("图片 #%d", imgNo),
 			})
+			if live := liveStreamsOf(img); len(live) > 0 {
+				specs := h264Streams(live)
+				for i := range specs {
+					specs[i].Kind = "live"
+					if specs[i].Container == "" {
+						specs[i].Container = "mp4"
+					}
+				}
+				seq++
+				groups[strconv.Itoa(seq)] = specs
+				parts = append(parts, site.Part{
+					Index:    seq,
+					ID:       fmt.Sprintf("%s-%d-live", noteID, imgNo),
+					Title:    fmt.Sprintf("图片 #%d · %s", imgNo, liveTitleSuffix),
+					Duration: liveDuration(live),
+					// 实况视频是附属内容：失败只记 warning，静态图照常交付。
+					Optional: true,
+				})
+			}
 		}
 	}
 	if len(parts) == 0 {
@@ -272,7 +296,22 @@ type imageItem struct {
 	URL        string `json:"url"`
 	URLPre     string `json:"urlPre"`
 	URLDefault string `json:"urlDefault"`
+	// LivePhoto 标记实况照片。少数页面不带该标记但仍附了实况码流，
+	// 因此是否实况以 liveStreamsOf 取到的码流为准，不单独依赖此字段。
+	LivePhoto bool `json:"livePhoto"`
+	// Stream 是实况照片附带的动态视频，结构与笔记级 video.media.stream 一致。
+	Stream liveStream `json:"stream"`
+	// Video 是另一种页面形态：实况视频挂在 imageList[].video.media 下。
+	Video noteVideo `json:"video"`
 }
+
+type liveStream struct {
+	H264 []h264Stream `json:"h264"`
+}
+
+// liveTitleSuffix 拼在实况视频 Part 标题后：`图片 #1 · 实况`。
+// 客户端按文件名把同一张图的静态图与实况视频配对，改这里要同步改客户端。
+const liveTitleSuffix = "实况"
 
 type noteVideo struct {
 	Media struct {
@@ -431,8 +470,13 @@ func (a *Adapter) isShortHost(host string) bool {
 // ---- 数据整理 ----
 
 func videoStreams(note note) []streamSpec {
+	return h264Streams(note.Video.Media.Stream.H264)
+}
+
+// h264Streams 把 h264 码流整理成 streamSpec，按码率降序（调用方取首条即最高档）。
+func h264Streams(streams []h264Stream) []streamSpec {
 	var out []streamSpec
-	for _, h := range note.Video.Media.Stream.H264 {
+	for _, h := range streams {
 		u := h.MasterURL
 		if u == "" && len(h.BackupURLs) > 0 {
 			u = h.BackupURLs[0]
@@ -456,6 +500,24 @@ func videoStreams(note note) []streamSpec {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Bandwidth > out[j].Bandwidth })
 	return out
+}
+
+// liveStreamsOf 取一张实况照片附带的动态视频码流；普通图片返回 nil。
+func liveStreamsOf(img imageItem) []h264Stream {
+	if len(img.Stream.H264) > 0 {
+		return img.Stream.H264
+	}
+	return img.Video.Media.Stream.H264
+}
+
+// liveDuration 取实况视频的时长，优先用码流自带的毫秒值。
+func liveDuration(streams []h264Stream) time.Duration {
+	for _, h := range streams {
+		if h.Duration > 0 {
+			return time.Duration(h.Duration) * time.Millisecond
+		}
+	}
+	return 0
 }
 
 func videoDuration(note note) time.Duration {

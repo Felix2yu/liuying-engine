@@ -14,6 +14,10 @@ indent_size = 2
 [*.go]
 indent_style = tab
 
+# Swift 按 4 空格（与 .swift-format 模板 indentation 一致，Xcode 默认）
+[*.swift]
+indent_size = 4
+
 # Makefile 的缩进必须是 tab，否则 recipe 不执行
 [{Makefile,*.mk}]
 indent_style = tab

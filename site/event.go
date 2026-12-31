@@ -13,7 +13,8 @@ type Event struct {
 	// BV 是哔哩哔哩专用字段，保留以兼容既有 NDJSON 消费方（不带 omitempty）。
 	BV   string `json:"bv"`
 	Page int    `json:"page,omitempty"`
-	// Kind 取值：video / audio / cover / danmaku / subtitle / image。
+	// Kind 取值：video / audio / cover / danmaku / subtitle / image / live。
+	// live 是实况照片附带的动态视频，与同一位置的 image 成对。
 	Kind     string  `json:"kind,omitempty"`
 	Current  int64   `json:"current,omitempty"`
 	Total    int64   `json:"total,omitempty"`

@@ -21,6 +21,26 @@ func stateHTML(noteJSON string) string {
 		`<script>window.__INITIAL_STATE__=` + noteJSON + `</script></body></html>`
 }
 
+// liveState 构造三张图的笔记：第 1 张是实况照片（码流在 stream.h264），
+// 第 2 张是普通图，第 3 张的实况码流挂在 video.media.stream.h264（另一页面形态）。
+func liveState() string {
+	return fmt.Sprintf(`{"note":{"noteDetailMap":{"%s":{"note":{`+
+		`"noteId":"%s","type":"normal","title":"实况测试","desc":"","xsecToken":"tok",`+
+		`"user":{"userId":"u3","nickname":"实况作者"},`+
+		`"imageList":[`+
+		`{"urlDefault":"http://sns-webpic-qc.xhscdn.com/a/1.jpg","livePhoto":true,`+
+		`"stream":{"h264":[`+
+		`{"masterUrl":"http://sns-video-v6.xhscdn.com/live/low.mp4?sign=a","width":720,"height":1280,"avgBitrate":1000,"duration":2400,"videoCodec":"h264","format":"mp4"},`+
+		`{"masterUrl":"http://sns-video-v6.xhscdn.com/live/high.mp4?sign=b","width":1080,"height":1920,"avgBitrate":3000,"duration":2400,"videoCodec":"h264","format":"mp4"}`+
+		`]}},`+
+		`{"urlDefault":"http://sns-webpic-qc.xhscdn.com/a/2.webp"},`+
+		`{"urlDefault":"http://sns-webpic-qc.xhscdn.com/a/3.jpg","livePhoto":true,`+
+		`"video":{"media":{"stream":{"h264":[`+
+		`{"masterUrl":"http://sns-video-v6.xhscdn.com/live/third.mp4?sign=c","width":1080,"height":1920,"avgBitrate":2000,"duration":1800,"videoCodec":"h264","format":"mp4"}`+
+		`]}}}}`+
+		`],"video":{},"extra":undefined}}}}}`, noteID, noteID)
+}
+
 func videoState() string {
 	return fmt.Sprintf(`{"note":{"noteDetailMap":{"%s":{"note":{`+
 		`"noteId":"%s","type":"video","title":"冷酷 } 测试","desc":"说明","xsecToken":"tok",`+
@@ -170,6 +190,82 @@ func TestShortLinkLoginRedirectPath(t *testing.T) {
 	}
 	if len(media) != 1 || media[0].Extra["xsec_token"] != "tok" {
 		t.Errorf("回退后解析结果错误: %+v", media)
+	}
+}
+
+func TestResolveLivePhotoPairs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, stateHTML(liveState()))
+	}))
+	defer srv.Close()
+
+	adapter := NewAdapter()
+	media, err := adapter.Resolve(
+		context.Background(), srv.URL+"/explore/"+noteID+"?xsec_token=tok", site.ResolveOptions{},
+	)
+	if err != nil {
+		t.Fatalf("Resolve 失败: %v", err)
+	}
+	if len(media) != 1 || len(media[0].Parts) != 5 {
+		t.Fatalf("实况笔记应拆成 5 个 Part（3 图 + 2 实况视频），实际 %+v", media)
+	}
+	m := media[0]
+	wantTitles := []string{"图片 #1", "图片 #1 · 实况", "图片 #2", "图片 #3", "图片 #3 · 实况"}
+	wantOptional := []bool{false, true, false, false, true}
+	for i, part := range m.Parts {
+		if part.Index != i+1 {
+			t.Errorf("Parts[%d].Index = %d, want %d", i, part.Index, i+1)
+		}
+		if part.Title != wantTitles[i] {
+			t.Errorf("Parts[%d].Title = %q, want %q", i, part.Title, wantTitles[i])
+		}
+		if part.Optional != wantOptional[i] {
+			t.Errorf("Parts[%d].Optional = %v, want %v", i, part.Optional, wantOptional[i])
+		}
+	}
+	if m.Parts[1].ID != noteID+"-1-live" || m.Parts[1].Duration.Seconds() != 2.4 {
+		t.Errorf("实况 Part 元数据错误: %+v", m.Parts[1])
+	}
+	if m.Parts[4].ID != noteID+"-3-live" || m.Parts[4].Duration.Seconds() != 1.8 {
+		t.Errorf("video.media 形态的实况 Part 元数据错误: %+v", m.Parts[4])
+	}
+
+	// 实况视频：kind=live、mp4、按码率降序、带 Referer 与 https。
+	set, err := adapter.Streams(context.Background(), m, site.Selection{PartIndex: 2})
+	if err != nil {
+		t.Fatalf("实况 Streams 失败: %v", err)
+	}
+	if len(set.Videos) != 2 {
+		t.Fatalf("应有 2 档实况码流，实际 %d", len(set.Videos))
+	}
+	if !strings.Contains(set.Videos[0].URL, "/live/high.mp4") {
+		t.Errorf("应按码率降序，首条 URL=%s", set.Videos[0].URL)
+	}
+	for _, s := range set.Videos {
+		if s.Kind != "live" || s.Container != "mp4" || !strings.HasPrefix(s.URL, "https://") {
+			t.Errorf("实况码流字段错误: %+v", s)
+		}
+		if s.Headers.Get("Referer") != "https://www.xiaohongshu.com/" {
+			t.Errorf("实况码流缺少 Referer: %+v", s.Headers)
+		}
+	}
+
+	// 普通图片仍是 kind=image。
+	imgSet, err := adapter.Streams(context.Background(), m, site.Selection{PartIndex: 3})
+	if err != nil {
+		t.Fatalf("图片 Streams 失败: %v", err)
+	}
+	if len(imgSet.Videos) != 1 || imgSet.Videos[0].Kind != "image" || imgSet.Videos[0].Container != "webp" {
+		t.Errorf("第 2 张图片码流错误: %+v", imgSet.Videos)
+	}
+
+	live3, err := adapter.Streams(context.Background(), m, site.Selection{PartIndex: 5})
+	if err != nil {
+		t.Fatalf("第 3 张实况 Streams 失败: %v", err)
+	}
+	if len(live3.Videos) != 1 || live3.Videos[0].Kind != "live" ||
+		!strings.Contains(live3.Videos[0].URL, "/live/third.mp4") {
+		t.Errorf("video.media 形态的实况码流错误: %+v", live3.Videos)
 	}
 }
 

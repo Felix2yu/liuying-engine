@@ -89,6 +89,9 @@ type Part struct {
 	Duration time.Duration
 	// URL 是该 Part 的可再解析地址（可选）。
 	URL string
+	// Optional 表示附属内容（例如实况照片的动态视频）：下载失败只记 warning，
+	// 不算整条任务失败，避免附属内容缺一组就重试整篇笔记。
+	Optional bool
 }
 
 // Selection 是码流选择偏好。零值表示「自动选最优」。
@@ -125,7 +128,8 @@ type Stream struct {
 	Container string
 	// HLS 为 true 表示 URL 指向 m3u8，需由 fetch 层走 HLS 分片路径。
 	HLS bool
-	// Kind 是产物类型：video（默认）/ audio / image。图集站点用它区分单张图片。
+	// Kind 是产物类型：video（默认）/ audio / image / live。
+	// image 与 live 用于图集与实况照片：live 是同位置 image 的伴随动态视频。
 	Kind string
 }
 

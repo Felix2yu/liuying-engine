@@ -41,6 +41,7 @@ func (e *Engine) Download(ctx context.Context, req Request, sink EventSink) (*Re
 		AuthorID: media[0].Author.ID,
 	}
 	var failures []string
+	var warnings []string
 	total := 0
 
 	for _, m := range media {
@@ -53,7 +54,13 @@ func (e *Engine) Download(ctx context.Context, req Request, sink EventSink) (*Re
 			outputs, err := e.downloadPart(ctx, m, part, req, sink)
 			if err != nil {
 				result.Outputs = append(result.Outputs, outputs...)
-				failures = append(failures, fmt.Sprintf("%s: %v", partLabel(m, part), err))
+				msg := fmt.Sprintf("%s: %v", partLabel(m, part), err)
+				if part.Optional {
+					// 附属内容（例如实况视频）失败不拖垮整条任务：记 warning 继续。
+					warnings = append(warnings, msg)
+				} else {
+					failures = append(failures, msg)
+				}
 				sink.Emit(Event{
 					Event:     "error",
 					MediaID:   m.ID,
@@ -68,14 +75,19 @@ func (e *Engine) Download(ctx context.Context, req Request, sink EventSink) (*Re
 	}
 
 	switch {
-	case len(failures) == 0:
+	case len(failures) == 0 && (len(result.Outputs) > 0 || len(warnings) == 0):
 		result.State = StateSucceeded
+	case len(failures) == 0:
+		// 只有附属内容且全部失败：没有任何产出，按失败处理，让调用方重试。
+		result.State = StateFailed
+		result.Warnings = append(warnings, failures...)
+		return result, NewError(CodeNetwork, StageTransfer, "%s", warnings[0])
 	case len(result.Outputs) == 0:
 		result.State = StateFailed
 	default:
 		result.State = StatePartial
 	}
-	result.Warnings = failures
+	result.Warnings = append(warnings, failures...)
 	if result.State == StateFailed {
 		return result, NewError(CodeNetwork, StageTransfer, "%s", failures[0])
 	}

@@ -216,6 +216,88 @@ func TestDownloadEventsUseStreamKind(t *testing.T) {
 	}
 }
 
+// perPartAdapter 允许按 PartIndex 返回不同码流（或失败），用于验证附属内容失败语义。
+type perPartAdapter struct {
+	*fakeAdapter
+	streams func(partIndex int) (*site.StreamSet, error)
+}
+
+func (p *perPartAdapter) Streams(_ context.Context, _ *site.Media, sel site.Selection) (*site.StreamSet, error) {
+	return p.streams(sel.PartIndex)
+}
+
+func TestOptionalPartFailureBecomesWarning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/broken" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = fmt.Fprint(w, "still")
+	}))
+	defer srv.Close()
+
+	newAdapter := func() *perPartAdapter {
+		m := &site.Media{
+			Site: "a", ID: "id1", Title: "标题",
+			Parts: []site.Part{
+				{Index: 1, Title: "图片 #1"},
+				{Index: 2, Title: "图片 #1 · 实况", Optional: true},
+			},
+		}
+		return &perPartAdapter{
+			fakeAdapter: &fakeAdapter{name: "a", hosts: []string{"https://a"}, site: m},
+			streams: func(idx int) (*site.StreamSet, error) {
+				url := srv.URL + "/ok"
+				if idx == 2 {
+					url = srv.URL + "/broken"
+				}
+				kind := "image"
+				container := "jpg"
+				if idx == 2 {
+					kind, container = "live", "mp4"
+				}
+				return &site.StreamSet{Videos: []site.Stream{{
+					URL: url, Kind: kind, Container: container,
+				}}}, nil
+			},
+		}
+	}
+
+	// 实况视频失败、静态图成功：整体仍算成功，失败只进 Warnings。
+	e := New(Options{}).Register(newAdapter())
+	res, err := e.Download(context.Background(), Request{URL: "https://a/v/1", OutputDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatalf("附属内容失败不应让任务失败: %v", err)
+	}
+	if res.State != StateSucceeded || len(res.Outputs) != 1 || len(res.Warnings) != 1 {
+		t.Fatalf("应成功且只有 1 个产出 + 1 条 warning: state=%s outputs=%d warnings=%v",
+			res.State, len(res.Outputs), res.Warnings)
+	}
+	if res.Outputs[0].Kind != "image" {
+		t.Errorf("产出应为静态图: %+v", res.Outputs[0])
+	}
+
+	// 主产物也失败：仍是失败，Warnings 里保留两条失败信息。
+	failing := newAdapter()
+	okStreams := failing.streams
+	failing.streams = func(idx int) (*site.StreamSet, error) {
+		if idx == 1 {
+			return &site.StreamSet{Videos: []site.Stream{{
+				URL: srv.URL + "/broken", Kind: "image", Container: "jpg",
+			}}}, nil
+		}
+		return okStreams(idx)
+	}
+	e2 := New(Options{}).Register(failing)
+	res2, err2 := e2.Download(context.Background(), Request{URL: "https://a/v/1", OutputDir: t.TempDir()}, nil)
+	if err2 == nil || res2.State != StateFailed {
+		t.Fatalf("主产物失败应报 failed: err=%v state=%s", err2, res2.State)
+	}
+	if len(res2.Warnings) != 2 {
+		t.Errorf("应保留两条失败信息，实际 %v", res2.Warnings)
+	}
+}
+
 func TestErrorIsMatchesByCode(t *testing.T) {
 	err := WrapError(CodeNetwork, StageTransfer, errors.New("dial tcp: timeout"), "下载失败")
 	if !errors.Is(err, &Error{Code: CodeNetwork}) {
